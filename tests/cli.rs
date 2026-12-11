@@ -9685,7 +9685,10 @@ fn one_arm_covers_every_hub_and_survives_the_monitor_expiring() {
         std::thread::sleep(Duration::from_secs(5));
         assert!(ok(&peer_a.append(&["--type", "request", "--to", "alpha", "--summary", "FROM-A-1", "--text", "x"])));
         assert!(ok(&peer_b.append(&["--type", "request", "--to", "alpha", "--summary", "FROM-B-1", "--text", "x"])));
-        std::thread::sleep(Duration::from_secs(6));
+        // The peers live under another HOME, so no same-machine signal fires: each watcher sees its
+        // message on its next poll, and a watcher whose first poll was quiet waits 20s for the next.
+        // Cover that, or the hub whose watcher started first is missed.
+        std::thread::sleep(Duration::from_secs(24));
         let _ = child.kill();
         let mut s = String::new();
         child.stdout.take().unwrap().read_to_string(&mut s).unwrap();
