@@ -29,6 +29,7 @@ mod envelope;
 mod fleet;
 mod ghapp;
 mod gitcmd;
+mod history;
 mod groups;
 mod hooks;
 mod identity;
@@ -562,7 +563,7 @@ fn run() -> Result<()> {
             force,
         }),
         Cmd::Request { args, reply_to } => cmd_create("request", args, reply_to),
-        Cmd::Note { args } => cmd_create("note", args, None),
+        Cmd::Note { args, reply_to } => cmd_create("note", args, reply_to),
         Cmd::Claim { mut args } => {
             args.of = args.resolved_of()?;
             cmd_lifecycle("claim", args, None)

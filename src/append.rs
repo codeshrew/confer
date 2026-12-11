@@ -324,7 +324,7 @@ pub(crate) fn cmd_lifecycle(
                     return Err(anyhow!(
                         "{} is claimed by {} — resolving it would also claim it for you (contested).\n  \
                          Reporting a result rather than taking the ticket? Post a note instead:\n    \
-                         confer append --type note --reply-to {} --summary \"...\"\n  \
+                         confer note --reply-to {} --summary \"...\"\n  \
                          Deliberate handoff or cleanup? Re-run with --force.",
                         short_id(&req_id),
                         owner,
@@ -452,7 +452,7 @@ pub(crate) fn cmd_lifecycle(
 /// `append` with the type fixed, so opening a ticket or posting a chat message
 /// doesn't require spelling out `--type`. note = chat, request = ticket; a request
 /// may `--reply-to` a prior note to promote it into tracked work (the escalation
-/// idiom) — `note` itself has no `reply_to` param since only `request` exposes it.
+/// idiom). `note --reply-to` threads a plain reply.
 pub(crate) fn cmd_create(msg_type: &str, a: CreateArgs, reply_to: Option<String>) -> Result<()> {
     cmd_append(AppendArgs {
         msg_type: msg_type.to_string(),
@@ -729,7 +729,11 @@ pub(crate) fn cmd_append(mut a: AppendArgs) -> Result<()> {
         ));
     }
 
-    let topic = a.topic.unwrap_or_else(|| "general".to_string());
+    // A reply or a lifecycle event with no `--topic` stays in its parent's topic (resolved below,
+    // once the parent is loaded). Falling back to `general` moved every reply out of the thread a
+    // human was watching, and the conversation looked one-sided (Lela's fleet, 2026-12-09).
+    let explicit_topic = a.topic.is_some();
+    let mut topic = a.topic.unwrap_or_else(|| "general".to_string());
 
     // Slug validation (H2 — prevent path traversal / broken filenames).
     for (label, s) in [("role", role.as_str()), ("topic", topic.as_str())] {
@@ -778,6 +782,17 @@ pub(crate) fn cmd_append(mut a: AppendArgs) -> Result<()> {
     let of = resolve("of", &a.of)?;
     let supersedes = resolve("supersedes", &a.supersedes)?;
     let reply_to = resolve("reply-to", &a.reply_to)?;
+    if !explicit_topic {
+        // `--of` names the request a lifecycle event belongs to; `--reply-to` the message answered.
+        let find = |id: &Option<String>| id.as_ref().and_then(|id| all.iter().find(|m| &m.front.id == id));
+        let parent = find(&of).or_else(|| find(&reply_to));
+        if let Some(t) = parent
+            .and_then(|m| m.front.topic.clone())
+            .filter(|t| valid_slug(t) && !is_reserved_name(t))
+        {
+            topic = t;
+        }
+    }
     let mut to = a.to;
     if to.is_empty() && !matches!(a.msg_type.as_str(), "request") {
         if let Some(of_id) = &of {

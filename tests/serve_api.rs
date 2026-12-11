@@ -298,7 +298,7 @@ fn overview_has_topic_board_and_fleet_shapes() {
 
     let topics = v["topics"].as_array().expect("topics array");
     let search = topics.iter().find(|t| t["slug"] == "search").expect("search topic present");
-    assert_eq!(search["messages"], 1);
+    assert_eq!(search["messages"], 2, "the request and its claim, which stays in the request's topic");
     assert_eq!(search["requests"], 1);
     for key in ["status", "stale", "lastTs"] {
         assert!(search.get(key).is_some(), "missing {key} in {search}");
@@ -736,8 +736,8 @@ fn messages_filters_by_topic_and_sanitizes_body() {
     assert_eq!(status, 200);
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let arr = v.as_array().expect("array");
-    assert_eq!(arr.len(), 1, "only the seeded search-topic message: {arr:?}");
-    let m = &arr[0];
+    assert_eq!(arr.len(), 2, "the seeded search-topic request and its claim: {arr:?}");
+    let m = arr.iter().find(|m| m["type"] == "request").expect("the request");
     for key in ["id", "from", "type", "ts", "host", "to", "cc", "topic", "summary", "body", "of", "replyTo", "supersedes", "refs"] {
         assert!(m.get(key).is_some(), "missing message.{key} in {m}");
     }

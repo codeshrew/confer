@@ -1394,7 +1394,7 @@ pub(crate) fn cmd_watch_status(role: Option<String>, json: bool, check: bool) ->
         });
         println!("{}", serde_json::to_string(&obj)?);
     } else {
-        let glyph = if healthy { "✓" } else { "⚠" };
+        let glyph = if healthy && stuck.is_empty() { "✓" } else { "⚠" };
         println!(
             "{glyph} watch [{}]: {state} — {detail}",
             if me.is_empty() { "<role>" } else { &me }

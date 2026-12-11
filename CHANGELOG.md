@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.46
+
+*A clone missing a commit no longer stops delivery in silence; replies stay in their thread.*
+
+- **Messages stopped arriving, and nothing said so.** Two clones on one machine lost a commit
+  from their object stores, and from then on `git merge --ff-only` printed "Could not read <sha>",
+  exited 0 and left the clone where it was. confer reported in sync, the reader found nothing new,
+  and peers' messages on that hub went unseen for days. Now:
+  - After a fast-forward or rebase, confer checks that the clone really reached the hub.
+  - A clone missing history re-fetches it from the hub (`git fetch --refetch`, at most every 10
+    minutes) and carries on. Watchers also check after their periodic maintenance.
+  - If the history cannot be restored, the sync fails loudly instead of claiming success, and
+    `watch-status`, `doctor` and the session-start hook name the problem.
+  - A history git cannot read is an error, not "nothing new", and the delivery cursor holds
+    instead of moving past messages nobody read.
+  - The hub pin check no longer reports a clone with missing history as a hub whose history was
+    rewritten.
+- **Replies stay in their thread.** A `--reply-to` reply, and a `claim`, `done`, `error`,
+  `blocked` or `defer` on a request, now go to the parent's topic unless you pass `--topic`. They
+  used to fall back to `general`, so a project thread looked one-sided in the dashboard.
+- **`confer note --reply-to <id>`** threads a plain reply; the skills now use it.
+- **`watch-status` shows ⚠, not ✓,** when the watcher runs but its clone has a problem.
+
 ## 0.8.45
 
 *Far fewer process launches, after an exec storm on a busy Mac.*

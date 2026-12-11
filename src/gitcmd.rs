@@ -111,11 +111,25 @@ pub fn clone_problems(root: &Path) -> Vec<String> {
             index_lock(root).display()
         ));
     }
-    if let Ok(n) = rev_count(root, "HEAD..@{u}") {
+    if !has_upstream(root) {
+        return v; // a local hub: nothing to fall behind
+    }
+    // Missing history first: it is why a clone stays behind, and the fix differs.
+    if let Some(gap) = crate::history::gap(root) {
+        v.push(format!(
+            "its history is missing a commit ({gap}), so it cannot take in new messages. confer \
+             re-fetches it on the next sync: run `confer sync` here; if that fails, re-clone this hub"
+        ));
+        return v; // the behind count below would only restate it
+    }
+    match rev_count(root, "HEAD..@{u}") {
         // A watcher fast-forwards right after each fetch, so a lag that survives is a stuck clone.
-        if n > 0 {
-            v.push(format!("{n} commit(s) behind the hub as of its last fetch; agents here read stale messages"));
+        Ok(n) if n > 0 => {
+            v.push(format!("{n} commit(s) behind the hub as of its last fetch; agents here read stale messages"))
         }
+        Ok(_) => {}
+        // "Could not count" is not "not behind".
+        Err(e) => v.push(format!("cannot compare it with the hub: {e}")),
     }
     v
 }
@@ -193,7 +207,7 @@ fn is_lock_contention(out: &Output) -> bool {
 /// git process (an IDE, a `git gc`, a human's manual commit) can still grab index.lock —
 /// so instead of hard-failing, we wait it out for a few seconds, then surface the real
 /// error. A read-only op never creates index.lock, so this only ever affects writers.
-fn run_to(root: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
+pub(crate) fn run_to(root: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let out = run_once(root, args, timeout)?;
@@ -347,7 +361,7 @@ fn acquire_lock(root: &Path) -> Result<Lock> {
 /// Acquire the clone lock, capping the wait at `min(own budget, overall)` — `overall` is the whole
 /// op's shared deadline (fetch+lock+push), so lock-wait can't consume time the push still needs and
 /// the op stays within its total budget. `None` → just the standalone lock budget (raw add+commit).
-fn acquire_lock_until(root: &Path, overall: Option<std::time::Instant>) -> Result<Lock> {
+pub(crate) fn acquire_lock_until(root: &Path, overall: Option<std::time::Instant>) -> Result<Lock> {
     use fs2::FileExt;
     use std::io::{Seek, Write};
     let p = root.join(".confer").join("gitlock");
@@ -429,7 +443,7 @@ fn rev_count(root: &Path, range: &str) -> Result<usize> {
 /// Relaying git's conflict output verbatim ended a message with "run `git rebase --continue`" —
 /// instructions for a rebase confer had already aborted. Keeping the diagnosis and dropping the
 /// hints leaves exactly one remedy in the text, and it is ours.
-fn first_line(stderr: &[u8]) -> String {
+pub(crate) fn first_line(stderr: &[u8]) -> String {
     let s = String::from_utf8_lossy(stderr);
     s.lines()
         .map(str::trim)
@@ -485,6 +499,17 @@ pub fn head(root: &Path) -> Result<String> {
     }
 }
 
+/// Do `a` and `b` name the same commit? False when either does not resolve.
+fn same_commit(root: &Path, a: &str, b: &str) -> bool {
+    let Ok(o) = output(root, &["rev-parse", a, b]) else { return false };
+    if !o.status.success() {
+        return false;
+    }
+    let s = String::from_utf8_lossy(&o.stdout);
+    let mut it = s.lines();
+    matches!((it.next(), it.next()), (Some(x), Some(y)) if x == y)
+}
+
 /// The best-common-ancestor of `a` and `b`, or None if either is unknown / they
 /// share no history.
 fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
@@ -512,8 +537,19 @@ pub fn cursor_anchor(root: &Path) -> Option<String> {
 /// full history. Falls back to full history if `since` isn't a known ancestor
 /// (e.g. a cursor from before history was reset). This is the incremental,
 /// skew-proof, O(new) read that replaces re-parsing the whole store each cycle.
+///
+/// A history git cannot walk is an ERROR, never an empty list: an empty list means "nothing new",
+/// and the reader would report exactly that while messages sat unread. It first tries to re-fetch
+/// what is missing ([`repair_history`]).
 pub fn added_message_files(root: &Path, since: Option<&str>) -> Result<Vec<PathBuf>> {
-    let collect = |range: &str| -> Option<Vec<PathBuf>> {
+    added_message_files_once(root, since).or_else(|e| match crate::history::repair(root) {
+        crate::history::Repair::Repaired => added_message_files_once(root, since),
+        _ => Err(e),
+    })
+}
+
+fn added_message_files_once(root: &Path, since: Option<&str>) -> Result<Vec<PathBuf>> {
+    let collect = |range: &str| -> Result<Vec<PathBuf>> {
         let o = output(
             root,
             &[
@@ -526,10 +562,9 @@ pub fn added_message_files(root: &Path, since: Option<&str>) -> Result<Vec<PathB
                 "--",
                 "threads",
             ],
-        )
-        .ok()?;
+        )?;
         if !o.status.success() {
-            return None;
+            return Err(anyhow!("could not read this clone's history ({})", first_line(&o.stderr)));
         }
         let mut seen = std::collections::HashSet::new();
         let mut files = Vec::new();
@@ -540,44 +575,69 @@ pub fn added_message_files(root: &Path, since: Option<&str>) -> Result<Vec<PathB
                 files.push(root.join(line));
             }
         }
-        Some(files)
+        Ok(files)
     };
+    if head(root).is_err() {
+        return Ok(Vec::new()); // a hub with no commits yet: nothing to read
+    }
     if let Some(c) = since {
         let short = &c[..c.len().min(10)];
-        if is_ancestor(root, c, "HEAD") {
+        match ancestry(root, c, "HEAD") {
             // Normal path: cursor is an ancestor of HEAD → the incremental range.
-            if let Some(files) = collect(&format!("{c}..HEAD")) {
-                return Ok(files);
+            Ok(true) => return collect(&format!("{c}..HEAD")),
+            Ok(false) => {
+                if let Some(base) = merge_base(root, c, "HEAD") {
+                    // Cursor is a real commit but diverged from HEAD (a force-push or
+                    // re-clone rewrote history) — reading `c..HEAD` would replay the whole
+                    // divergent history. Bound it to the merge-base tail instead, loudly.
+                    crate::warn_safety(format!(
+                        "cursor {short} diverged from HEAD (force-push/re-clone?); re-reading from its merge-base"
+                    ));
+                    return collect(&format!("{base}..HEAD"));
+                }
             }
-        } else if let Some(base) = merge_base(root, c, "HEAD") {
-            // Cursor is a real commit but diverged from HEAD (a force-push or
-            // re-clone rewrote history) — reading `c..HEAD` would replay the whole
-            // divergent history. Bound it to the merge-base tail instead, loudly.
-            crate::warn_safety(format!("cursor {short} diverged from HEAD (force-push/re-clone?); re-reading from its merge-base"));
-            return Ok(collect(&format!("{base}..HEAD")).unwrap_or_default());
+            // git could not walk from the cursor. If the clone's own history is broken, replaying
+            // "everything" would read nothing (or a firehose once repaired): report it instead.
+            Err(e) => {
+                if let Some(gap) = crate::history::gap(root) {
+                    return Err(anyhow!("this clone's history is missing a commit ({gap}); not reading past cursor {short}: {e}"));
+                }
+                // Only a cursor this clone has never seen is "unknown". One that is here and still
+                // could not be walked (a timeout, a git that would not start) is a failure to retry.
+                if crate::history::object_present(root, c) != Some(false) {
+                    return Err(anyhow!("could not tell whether cursor {short} is in HEAD: {e}"));
+                }
+            }
         }
         // Cursor is entirely unknown (GC'd / foreign sha) — replay full history,
         // but never SILENTLY: a firehose must be diagnosable (G1).
         crate::warn_safety(format!("cursor {short} is unknown (history reset/pruned); re-reading full store"));
     }
-    Ok(collect("HEAD").unwrap_or_default())
+    collect("HEAD")
 }
 
 /// Message files added since `since` (exclusive) up to `until`, GROUPED by the commit that added
 /// them, in commit order. Powers the delivery-cursor HOLD (M1 / grok PHEQ76): the reactive loop can
 /// advance only through commits whose ENTIRE added-message set loaded, never skipping an
-/// in-history-but-unreadable message. `since` None → from the start. Best-effort: an unresolvable
-/// range yields an empty vec (the caller then advances normally, as before).
+/// in-history-but-unreadable message. `since` None → from the start. A range git cannot walk is an
+/// error; the caller then holds the cursor where it is.
 pub fn added_message_files_by_commit(
     root: &Path,
     since: Option<&str>,
     until: &str,
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
     let range = match since {
-        Some(c) if is_ancestor(root, c, until) => format!("{c}..{until}"),
-        Some(c) => match merge_base(root, c, until) {
-            Some(base) => format!("{base}..{until}"),
-            None => until.to_string(), // cursor unknown → whole history up to `until`
+        Some(c) => match ancestry(root, c, until) {
+            Ok(true) => format!("{c}..{until}"),
+            Ok(false) => match merge_base(root, c, until) {
+                Some(base) => format!("{base}..{until}"),
+                None => until.to_string(), // cursor unknown → whole history up to `until`
+            },
+            Err(e) => match (crate::history::gap(root), crate::history::object_present(root, c)) {
+                (Some(gap), _) => return Err(anyhow!("this clone's history is missing a commit ({gap}): {e}")),
+                (None, Some(false)) => until.to_string(), // a cursor never seen here
+                (None, _) => return Err(anyhow!("could not tell whether the cursor is in {until}: {e}")),
+            },
         },
         None => until.to_string(),
     };
@@ -586,7 +646,7 @@ pub fn added_message_files_by_commit(
         &["log", "--reverse", "--diff-filter=A", "--name-only", "--format=%H", &range, "--", "threads"],
     )?;
     if !o.status.success() {
-        return Ok(Vec::new());
+        return Err(anyhow!("could not read this clone's history ({})", first_line(&o.stderr)));
     }
     let mut groups: Vec<(String, Vec<PathBuf>)> = Vec::new();
     for line in String::from_utf8_lossy(&o.stdout).lines() {
@@ -606,15 +666,21 @@ pub fn added_message_files_by_commit(
     Ok(groups)
 }
 
-/// Is `a` an ancestor of `b`? (false if `a` is unknown / unrelated.) The reachability primitive the
-/// known_hubs pin verify reuses (design/35): a rewritten-history fork won't contain our pinned tip.
-pub(crate) fn is_ancestor(root: &Path, a: &str, b: &str) -> bool {
-    output(root, &["merge-base", "--is-ancestor", a, b])
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Is `a` an ancestor of `b`? Keeps "no" apart from "could not tell". git answers 1 for a clean no and
+/// 128 when it could not walk the history at all (an unknown sha, or a commit missing from the
+/// object store). Callers that would act on a no (replay everything, call a hub rewritten) must
+/// not act on a failure.
+pub(crate) fn ancestry(root: &Path, a: &str, b: &str) -> Result<bool> {
+    let o = output(root, &["merge-base", "--is-ancestor", a, b])?;
+    match o.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(anyhow!("{}", first_line(&o.stderr))),
+    }
 }
 
-fn has_upstream(root: &Path) -> bool {
+
+pub(crate) fn has_upstream(root: &Path) -> bool {
     output(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -830,8 +896,14 @@ pub fn ref_state(root: &Path) -> Option<Vec<u8>> {
 }
 
 /// Housekeeping that `git fetch` would otherwise start after every fetch. Best-effort.
+///
+/// Then check the history is still whole. Maintenance repacks and prunes, and a blobless clone is
+/// where commits went missing; finding out here beats finding out when a peer's message never shows.
 pub fn maintain(root: &Path) {
     let _ = run_to(root, &["maintenance", "run", "--auto", "--quiet"], Duration::from_secs(60));
+    if let crate::history::Repair::Failed(gap) = crate::history::repair(root) {
+        crate::warn_safety(format!("this clone's history is missing a commit and a re-fetch did not restore it: {gap}"));
+    }
 }
 
 fn reconcile_after_fetch(
@@ -945,12 +1017,13 @@ fn reconcile_push(
         // Reconcile to the latest upstream: fast-forward if we've added nothing,
         // else rebase our commits on top (clean by the unique-file-per-message
         // invariant; abort + surface on any real conflict).
-        let behind = rev_count(root, "HEAD..@{u}").map_err(|e| Stall::Stranded(format!(
-            "could not compare this clone with the hub ({e}) — refusing to call that 'in sync'"
-        )))?;
-        let ahead = rev_count(root, "@{u}..HEAD").map_err(|e| Stall::Stranded(format!(
-            "could not compare this clone with the hub ({e}) — refusing to call that 'in sync'"
-        )))?;
+        let compare = |range: &str| {
+            rev_count(root, range).map_err(|e| Stall::Stranded(format!(
+                "could not compare this clone with the hub ({e}) — refusing to call that 'in sync'"
+            )))
+        };
+        let behind = compare("HEAD..@{u}")?;
+        let ahead = compare("@{u}..HEAD")?;
         if behind > 0 {
             if ahead == 0 {
                 let m = wt(&["merge", "--ff-only", "--quiet", "@{u}"])
@@ -969,6 +1042,25 @@ fn reconcile_push(
                         )));
                     }
                     return Err(Stall::Stranded(format!("fast-forward from the hub failed: {}", first_line(&m.stderr))));
+                }
+                // A zero exit is not proof. With a commit missing from the object store, git prints
+                // "Could not read <sha>", exits 0 and leaves HEAD where it was, so confer reported
+                // in sync while the clone fell behind for good. Check that HEAD reached the hub.
+                if !same_commit(root, "HEAD", "@{u}") {
+                    let why = match crate::history::repair_locked(root, true) {
+                        crate::history::Repair::Repaired => match wt(&["merge", "--ff-only", "--quiet", "@{u}"]) {
+                            Ok(_) if same_commit(root, "HEAD", "@{u}") => None,
+                            _ => Some(format!("HEAD did not move ({})", first_line(&m.stderr))),
+                        },
+                        crate::history::Repair::Failed(gap) => Some(format!("this clone's history is missing a commit: {gap}")),
+                        crate::history::Repair::Intact => Some(format!("HEAD did not move ({})", first_line(&m.stderr))),
+                    };
+                    if let Some(why) = why {
+                        return Err(Stall::Stranded(format!(
+                            "this clone is {behind} commit(s) behind the hub and could not catch up: {why}. \
+                             Run `confer sync`; if it persists, re-clone this hub"
+                        )));
+                    }
                 }
             } else {
                 // ALWAYS abort before returning. `sg` fails on the 15s per-call timeout, and the
@@ -990,6 +1082,14 @@ fn reconcile_push(
                              changed). Resolve the divergence, then run `confer sync` — {}",
                             first_line(&r.stderr)
                         )));
+                    }
+                    // Same proof as the fast-forward: the hub's tip must now be in HEAD.
+                    Ok(_) if !ancestry(root, "@{u}", "HEAD").unwrap_or(false) => {
+                        let gap = match crate::history::repair_locked(root, true) {
+                            crate::history::Repair::Failed(g) => g,
+                            _ => "the hub's tip is not in HEAD after the rebase".into(),
+                        };
+                        return Err(Stall::Stranded(format!("rebase onto the hub did not take: {gap}")));
                     }
                     Ok(_) => {}
                 }
@@ -1029,6 +1129,7 @@ fn reconcile_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::repair as repair_history;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1103,6 +1204,61 @@ mod tests {
             files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    /// A clone whose history lost a commit, as two Batcomputer clones did (2026-12-10). The hub
+    /// gets m1, m2 from a peer; the clone takes both in, then loses m1's object; the hub moves on
+    /// to m3. Returns (hub, clone, m2, m3).
+    fn clone_missing_a_commit(graph: bool) -> (PathBuf, PathBuf, String, String) {
+        let (hub, c, _) = hub_and_clone();
+        let peer = clone_of(&hub);
+        let m1 = commit(&peer, "m1");
+        let m2 = commit(&peer, "m2");
+        git(&peer, &["push", "-q"]);
+        git(&c, &["config", "fetch.unpackLimit", "100000"]); // keep fetched objects loose
+        git(&c, &["pull", "-q", "--ff-only"]);
+        let m3 = commit(&peer, "m3");
+        git(&peer, &["push", "-q"]);
+        git(&c, &["fetch", "-q"]);
+        if graph {
+            // A commit-graph remembers m1's parents after its object is gone: merges then succeed
+            // while a full walk still fails. The probe must not trust the graph.
+            git(&c, &["commit-graph", "write", "--reachable"]);
+        }
+        std::fs::remove_file(c.join(".git/objects").join(&m1[..2]).join(&m1[2..])).unwrap();
+        (hub, c, m2, m3)
+    }
+
+    #[test]
+    fn a_clone_missing_a_commit_refetches_it_instead_of_staying_behind_in_silence() {
+        let (_hub, c, m2, m3) = clone_missing_a_commit(false);
+        assert!(crate::history::gap(&c).is_some(), "the damage is visible");
+        assert!(clone_problems(&c).iter().any(|p| p.contains("missing a commit")), "{:?}", clone_problems(&c));
+        assert!(reconcile_push(&c, true, None).is_ok(), "the sync repairs it and catches up");
+        assert_eq!(rev(&c, "HEAD"), m3, "HEAD really reached the hub");
+        assert!(crate::history::gap(&c).is_none());
+        assert_eq!(names(&added_message_files(&c, Some(&m2)).unwrap()), vec!["m3.md"]);
+    }
+
+    #[test]
+    fn a_commit_graph_does_not_hide_a_missing_commit() {
+        let (_hub, c, _m2, _m3) = clone_missing_a_commit(true);
+        assert!(crate::history::gap(&c).is_some(), "seen through the commit-graph");
+        assert_eq!(repair_history(&c), crate::history::Repair::Repaired);
+        assert!(crate::history::gap(&c).is_none());
+    }
+
+    #[test]
+    fn a_gap_that_cannot_be_repaired_is_an_error_never_in_sync_or_nothing_new() {
+        let (_hub, c, m2, _m3) = clone_missing_a_commit(false);
+        git(&c, &["remote", "set-url", "origin", "/nonexistent/hub"]);
+        assert!(
+            matches!(reconcile_push(&c, false, None), Err(Stall::Stranded(_))),
+            "not 'in sync' while HEAD sits behind the hub"
+        );
+        assert!(added_message_files(&c, Some(&m2)).is_err(), "not an empty 'nothing new'");
+        assert!(added_message_files_by_commit(&c, Some(&m2), "HEAD").is_err());
+        assert!(matches!(repair_history(&c), crate::history::Repair::Failed(_)));
     }
 
     #[test]

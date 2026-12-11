@@ -56,7 +56,12 @@ pub fn messages_since(root: &Path, since: Option<&str>) -> Result<Vec<Message>> 
 pub fn safe_advance(root: &Path, since: Option<&str>, target: &str) -> (Option<String>, Vec<PathBuf>) {
     let groups = match crate::gitcmd::added_message_files_by_commit(root, since, target) {
         Ok(g) => g,
-        Err(_) => return (Some(target.to_string()), Vec::new()), // can't analyze → advance as before
+        // History git cannot walk: hold. Advancing past a range nobody could read is how messages
+        // were skipped for good; `messages_since` reports the failure to the agent.
+        Err(e) => {
+            crate::warn_safety(format!("could not check what was delivered ({e}); the cursor stays put"));
+            return (None, Vec::new());
+        }
     };
     let mut last_good: Option<String> = None;
     for (sha, files) in groups {

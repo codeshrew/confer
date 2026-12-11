@@ -84,6 +84,11 @@ mod tests {
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let (r, w) = (fds[0], fds[1]);
+        // Close-on-exec, or a git that another test spawns meanwhile inherits the read end and
+        // keeps the pipe alive (seen as a flake once the suite spawned more processes).
+        for fd in fds {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
         let probe = |fd| {
             let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
             let n = unsafe { libc::poll(&mut p, 1, 0) };

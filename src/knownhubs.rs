@@ -125,10 +125,14 @@ pub fn verify(name: &str, root_dir: &Path) -> Verdict {
                     "pin has no confirmed-good tip — re-confirm with `confer hub repin`".into(),
                 );
             }
-            if gitcmd::is_ancestor(root_dir, &rec.tip, "HEAD") {
-                Verdict::Match { new_tip: head }
-            } else {
-                Verdict::TipUnreachable { pinned_tip: rec.tip.clone() }
+            match gitcmd::ancestry(root_dir, &rec.tip, "HEAD") {
+                Ok(true) => Verdict::Match { new_tip: head },
+                // A clone missing a commit cannot walk to the pinned tip. That says nothing about
+                // the hub, so it must not read as "history rewritten".
+                Err(e) if crate::history::gap(root_dir).is_some() => {
+                    Verdict::NotVerifiable(format!("this clone's history is incomplete ({e}); run `confer sync`"))
+                }
+                _ => Verdict::TipUnreachable { pinned_tip: rec.tip.clone() },
             }
         }
     }

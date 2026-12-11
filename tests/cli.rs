@@ -2903,6 +2903,34 @@ fn reply_to_your_own_thread_post_addresses_its_recipients_not_no_one() {
 }
 
 #[test]
+fn replies_and_lifecycle_events_stay_in_their_parents_topic() {
+    // Lela's fleet (2026-12-09): replies and claim/done with no --topic fell back to `general`, so a
+    // project thread looked one-sided in the dashboard while delivery was fine.
+    let hub = new_hub();
+    let a = hub.clone("alpha");
+    let b = hub.clone("beta");
+    let req = a.send(&[
+        "--type", "request", "--to", "beta", "--topic", "studio-review", "--summary", "review the deck",
+        "--text", "please",
+    ]);
+    b.pull();
+    let topic_of = |o: &Output| -> String {
+        assert!(ok(o), "{}", err(o));
+        let id = out(o).lines().last().unwrap_or_default().trim().to_string();
+        let shown = out(&b.confer(&["show", &id]));
+        shown.lines().find_map(|l| l.strip_prefix("topic: ")).unwrap_or("?").trim().to_string()
+    };
+    let reply = b.confer(&["note", "--reply-to", &req, "--summary", "on it", "--text", "looking now"]);
+    assert_eq!(topic_of(&reply), "studio-review", "`note --reply-to` threads, and keeps the topic");
+    assert_eq!(topic_of(&b.confer(&["claim", &req])), "studio-review");
+    assert_eq!(topic_of(&b.confer(&["done", &req, "--summary", "reviewed"])), "studio-review");
+    let moved = b.confer(&[
+        "note", "--reply-to", &req, "--topic", "general", "--summary", "aside", "--text", "elsewhere",
+    ]);
+    assert_eq!(topic_of(&moved), "general", "an explicit --topic still wins");
+}
+
+#[test]
 fn a_reply_that_resolves_to_no_audience_warns_it_wakes_nobody() {
     // Surface the silent "wakes nobody" case: a reply whose addressing resolves to no one lands on
     // the board but reaches no inbox — the sender must be told, not left to discover it went dark.
@@ -3794,7 +3822,7 @@ fn done_on_a_request_claimed_by_another_role_refuses_without_force() {
     assert!(!ok(&d), "must refuse to resolve a request another role holds: {}", err(&d));
     let e = err(&d);
     assert!(e.contains("claimed by beta"), "must name the current owner: {e}");
-    assert!(e.contains("--type note"), "must name the note path (the usual intent): {e}");
+    assert!(e.contains("confer note --reply-to"), "must name the note path (the usual intent): {e}");
     assert!(e.contains("--force"), "must name the override for a deliberate handoff: {e}");
     // Nothing landed: no claim, no done — the refusal is total, not partial.
     a.pull();

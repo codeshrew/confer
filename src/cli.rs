@@ -263,6 +263,10 @@ pub(crate) enum Cmd {
     Note {
         #[command(flatten)]
         args: CreateArgs,
+        /// the message this answers (threading). The reply stays in that message's topic and is
+        /// addressed to its author unless you pass `--topic` / `--to`.
+        #[arg(long = "reply-to")]
+        reply_to: Option<String>,
     },
     /// Claim a request (you're taking it). Sugar for `append --type claim --of`.
     /// Takes the request id positionally (`confer claim <id>`) or via `--of`.
