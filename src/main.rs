@@ -439,7 +439,7 @@ fn main() -> std::process::ExitCode {
 /// at that hub via CONFER_HUB, so every hub-scoped command respects it with no per-command plumbing. A
 /// path to an existing hub clone is used directly; otherwise the value is matched as a NAME against the
 /// machine's known hubs (case-insensitive substring of each hub's name). Exactly one match wins.
-fn apply_hub_selector(sel: &str) -> Result<()> {
+fn apply_hub_selector(sel: &str, acts: bool) -> Result<()> {
     let p = std::path::Path::new(sel);
     if p.is_dir() && (p.join(".git").exists() || p.join(".confer-version").exists()) {
         std::env::set_var("CONFER_HUB", p.canonicalize()?);
@@ -481,7 +481,8 @@ fn apply_hub_selector(sel: &str) -> Result<()> {
         [] => Err(anyhow!(
             "no hub matches '{sel}' — see `confer hubs` for the hubs on this machine"
         )),
-        [(_, path)] => {
+        [(label, path)] => {
+            let path = own_clone(label, path, acts, &hub_label)?;
             std::env::set_var("CONFER_HUB", path);
             Ok(())
         }
@@ -493,10 +494,75 @@ fn apply_hub_selector(sel: &str) -> Result<()> {
     }
 }
 
+/// Which clone of hub `label` a `--hub <name>` means. On a shared machine every agent's clones of a
+/// hub sit side by side, and the first one registered used to win, so an agent naming a hub could
+/// land in another agent's clone and sign as it. Pick the clone of a role this session has said it
+/// is. With no such word: reads may use any clone, but a command that acts (`acts`) refuses rather
+/// than guess.
+fn own_clone(
+    label: &str,
+    first: &std::path::Path,
+    acts: bool,
+    hub_label: &dyn Fn(&std::path::Path) -> String,
+) -> Result<std::path::PathBuf> {
+    let mut clones: Vec<(std::path::PathBuf, String)> = crosshub::prune()
+        .into_iter()
+        .map(|m| (std::path::PathBuf::from(m.dir), m.role))
+        .filter(|(d, _)| d.exists() && hub_label(d) == label)
+        .collect();
+    clones.sort();
+    clones.dedup();
+    let mut roles: Vec<&str> = clones.iter().map(|(_, r)| r.as_str()).collect();
+    roles.sort_unstable();
+    roles.dedup();
+    if roles.len() <= 1 {
+        return Ok(clones.first().map_or_else(|| first.to_path_buf(), |(d, _)| d.clone()));
+    }
+    let listed = roles.join(", ");
+    match whoami::session_roles() {
+        Some(me) => clones
+            .iter()
+            .find(|(_, r)| me.contains(r))
+            .map(|(d, _)| d.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "none of this session's roles ({}) has a clone of '{label}' on this machine (the clones here \
+                     belong to {listed}). Join it as yourself first.",
+                    me.join(", ")
+                )
+            }),
+        None if !acts => Ok(first.to_path_buf()),
+        None => Err(anyhow!(
+            "'{label}' has clones for several roles on this machine ({listed}), and this command would act as \
+             one of them. Say which you are: CONFER_ROLE=<role>, or --hub <path to your clone> (`confer clones`)."
+        )),
+    }
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Some(sel) = &cli.hub {
-        apply_hub_selector(sel)?;
+        // Commands that sign, or change a role's mail state, must land in the caller's own clone.
+        let acts = matches!(
+            cli.cmd,
+            Cmd::Append { .. }
+                | Cmd::Request { .. }
+                | Cmd::Note { .. }
+                | Cmd::Claim { .. }
+                | Cmd::Done { .. }
+                | Cmd::Error { .. }
+                | Cmd::Blocked { .. }
+                | Cmd::Defer { .. }
+                | Cmd::Suggest { .. }
+                | Cmd::Ack { .. }
+                | Cmd::Inbox { .. }
+                | Cmd::Poll { .. }
+                | Cmd::Describe { .. }
+                | Cmd::Retire { .. }
+                | Cmd::Resume { .. }
+                | Cmd::Rename { .. }
+        );
+        apply_hub_selector(sel, acts)?;
     }
     match cli.cmd {
         Cmd::Join {

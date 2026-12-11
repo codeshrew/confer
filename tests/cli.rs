@@ -584,6 +584,62 @@ fn join_registers_role_card_visible_in_who() {
     );
 }
 
+/// Run confer as a session that has said it is `role` (`CONFER_ROLE`), from `cwd`, with no
+/// `CONFER_HUB` unless `hub` names one: how an agent on a shared machine actually lands somewhere.
+fn as_session(home: &Path, role: Option<&str>, cwd: &Path, hub: Option<&Path>, args: &[&str]) -> Output {
+    let mut c = Command::new(BIN);
+    c.env("HOME", home).env_remove("CONFER_HUB").env_remove("CONFER_ROLE").env_remove("CLAUDE_CODE_SESSION_ID");
+    if let Some(r) = role {
+        c.env("CONFER_ROLE", r);
+    }
+    if let Some(h) = hub {
+        c.env("CONFER_HUB", h);
+    }
+    c.current_dir(cwd).args(args).output().expect("run confer")
+}
+
+#[test]
+fn a_session_cannot_sign_or_clear_mail_from_another_roles_clone() {
+    // Travel, standing in Herald's clone on a shared Mac, posted two notes signed as Herald and
+    // marked all of Herald's mail read (batcomputer-local, 2026-12-11).
+    let hub = new_hub();
+    let a = hub.clone("alpha");
+    let b = hub.clone("beta");
+    assert!(ok(&a.confer(&["join", "--role", "alpha"])));
+    assert!(ok(&b.confer(&["join", "--role", "beta"])));
+    let in_alphas = |args: &[&str]| as_session(&hub.home, Some("beta"), &a.dir, None, args);
+    let o = in_alphas(&["note", "--to", "alpha", "--summary", "hi", "--text", "x"]);
+    assert!(!ok(&o), "beta must not post from alpha's clone");
+    assert!(err(&o).contains("belongs to 'alpha'"), "{}", err(&o));
+    assert!(!ok(&in_alphas(&["ack"])), "nor clear alpha's mail");
+    assert!(!ok(&in_alphas(&["inbox"])), "reading marks read, so it is refused too");
+    assert!(ok(&in_alphas(&["inbox", "--peek"])), "a peek changes nothing");
+    let forced = in_alphas(&["note", "--to", "alpha", "--summary", "hi", "--text", "x", "--force"]);
+    assert!(ok(&forced), "--force is the deliberate path: {}", err(&forced));
+    assert!(ok(&as_session(&hub.home, Some("alpha"), &a.dir, None, &["note", "--to", "beta", "--summary", "mine", "--text", "y"])));
+}
+
+#[test]
+fn hub_by_name_lands_in_the_callers_own_clone() {
+    // `--hub <name>` used to pick whichever clone of the hub registered first, so on a shared machine
+    // an agent naming a hub could land in another agent's clone and sign as it.
+    let hub = new_hub();
+    let a = hub.clone("alpha");
+    let b = hub.clone("beta");
+    assert!(ok(&a.confer(&["join", "--role", "alpha"])));
+    assert!(ok(&b.confer(&["join", "--role", "beta"])));
+    let elsewhere = tmp("elsewhere");
+    let o = as_session(&hub.home, Some("beta"), &elsewhere, None, &["--hub", "hub", "note", "--to", "alpha", "--summary", "from beta", "--text", "z"]);
+    assert!(ok(&o), "{}", err(&o));
+    b.pull();
+    let last = out(&b.confer(&["read", "--last", "1"]));
+    assert!(last.contains("from beta") && last.contains("beta"), "signed as beta, from beta's clone: {last}");
+    let unsure = as_session(&hub.home, None, &elsewhere, None, &["--hub", "hub", "note", "--to", "alpha", "--summary", "who", "--text", "?"]);
+    assert!(!ok(&unsure), "with several roles here and no word on which, an act is refused");
+    assert!(err(&unsure).contains("several roles"), "{}", err(&unsure));
+    assert!(ok(&as_session(&hub.home, None, &elsewhere, None, &["--hub", "hub", "who"])), "a read still works");
+}
+
 #[test]
 fn join_seeds_machine_config_and_known_hubs() {
     // design/35 phase 2 seed-on-join: a human-run join records the hub's routing in the machine

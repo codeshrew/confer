@@ -397,6 +397,13 @@ pub(crate) fn cmd_show(id: String, role: Option<String>, json: bool) -> Result<(
 /// (design/37 item 6/11).
 pub(crate) fn cmd_inbox(role: Option<String>, peek: bool, json: bool) -> Result<()> {
     let root = config::repo_root()?;
+    // Reading marks mail read, so reading another role's inbox clears it. A peek changes nothing;
+    // an explicit --role is deliberate.
+    if role.is_none() && !peek {
+        if let Some(owner) = config::clone_role(&root) {
+            crate::whoami::check_acting_as(&owner)?;
+        }
+    }
     let me = config::resolve_role(role, &root).unwrap_or_default();
     if me.is_empty() {
         return Err(anyhow!(
@@ -499,6 +506,13 @@ pub(crate) fn mark_request_read(of: &str, role: Option<String>) {
 
 pub(crate) fn cmd_ack(id: Option<String>, role: Option<String>) -> Result<()> {
     let root = config::repo_root()?;
+    // Reading marks mail read, so reading another role's inbox clears it (an explicit --role is
+    // deliberate).
+    if role.is_none() {
+        if let Some(owner) = config::clone_role(&root) {
+            crate::whoami::check_acting_as(&owner)?;
+        }
+    }
     let me = config::resolve_role(role, &root).unwrap_or_default();
     if me.is_empty() {
         return Err(anyhow!(

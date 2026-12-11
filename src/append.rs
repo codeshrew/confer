@@ -565,6 +565,16 @@ pub(crate) fn cmd_append(mut a: AppendArgs) -> Result<()> {
             ));
         }
     }
+    // The same mistake without `--from`: a session that has said who it is, standing in another
+    // role's clone. `--force` is the deliberate path, as above.
+    if let Some(owner) = config::clone_role(&root) {
+        if let Err(e) = crate::whoami::check_acting_as(&owner) {
+            if !a.force {
+                return Err(e);
+            }
+            crate::warn_safety(format!("posting from '{owner}'s clone as '{owner}' (--force)."));
+        }
+    }
     // Surface a silently-dead watch on the next active command: if you armed a watch but it isn't
     // running (backgrounded/reaped), you're not being woken — say so now rather than let you go dark.
     warn_if_watch_should_be_live(&root, &role);

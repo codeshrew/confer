@@ -98,6 +98,13 @@ pub fn live_reader_for_session(session: &str) -> Option<u32> {
     crate::watchlock::pid_is_live_confer(pid).then_some(pid)
 }
 
+/// The project a live plugin reader for `session` serves.
+pub(crate) fn session_project(session: &str) -> Option<String> {
+    live_reader_for_session(session)?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(reader_file(session)?).ok()?).ok()?;
+    v.get("project").and_then(|p| p.as_str()).map(String::from)
+}
+
 /// The plugin reader's pid if, for the CURRENT session, it is live and (hub, role) is one of the
 /// hubs it will read, so a missing watcher there is one it is about to start, not a fault.
 pub fn starting(hub_key: &str, role: &str) -> Option<u32> {

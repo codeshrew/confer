@@ -106,6 +106,53 @@ fn resolve() -> Option<Answer> {
     (!roles.is_empty()).then_some(Answer { source: "project", detail: project, roles })
 }
 
+/// The roles this harness session has said it is, from anything but the clone it happens to be
+/// standing in: `$CONFER_ROLE`, else the roles this session armed. None when it has said nothing
+/// (a human at a terminal, a script, a test).
+pub(crate) fn session_roles() -> Option<Vec<String>> {
+    if let Some(r) = std::env::var("CONFER_ROLE").ok().filter(|r| !r.is_empty()) {
+        return Some(vec![r]);
+    }
+    let s = autoheal::current_session()?;
+    let mut roles: Vec<String> = autoheal::load()
+        .targets
+        .into_iter()
+        .filter(|t| t.session.as_deref() == Some(s.as_str()))
+        .map(|t| t.role)
+        .collect();
+    // A session the plugin delivers for never armed anything itself: what it is, is what the plugin
+    // delivers to it, the roles remembered for its project.
+    if roles.is_empty() {
+        if let Some(project) = crate::plugin::session_project(&s) {
+            roles = crate::plugin::remembered(&project).unwrap_or_default().into_iter().map(|(_, r)| r).collect();
+        }
+    }
+    roles.sort();
+    roles.dedup();
+    (!roles.is_empty()).then_some(roles)
+}
+
+/// Refuse to act as `clone_role` when this session has said it is someone else.
+///
+/// The signing key belongs to the clone, so whichever clone a command lands in decides who the
+/// message is from. On a shared machine every agent's clones sit side by side, and an agent that
+/// runs confer from the wrong directory (or names a hub that resolves to another agent's clone)
+/// signs as that agent, verified and all. Travel posted two notes and cleared Herald's inbox that
+/// way (batcomputer-local, 2026-12-11), and a review request went out as Herald on 2026-11-20.
+pub(crate) fn check_acting_as(clone_role: &str) -> Result<()> {
+    match session_roles() {
+        Some(me) if !me.iter().any(|r| r == clone_role) => Err(anyhow::anyhow!(
+            "this session is {} but this clone belongs to '{clone_role}': acting here would sign as \
+             {clone_role} and use {clone_role}'s inbox.\n  \
+             Use your own clone: `confer clones` lists them, then cd there or pass --hub <its path>.\n  \
+             Not a session for {}? Set CONFER_ROLE={clone_role} to say so.",
+            me.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" / "),
+            me.join(" / ")
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn cmd(json: bool) -> Result<()> {
     let Some(a) = resolve() else {
         eprintln!(
