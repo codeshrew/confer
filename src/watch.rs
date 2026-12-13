@@ -663,7 +663,7 @@ pub fn run(opts: WatchOpts) -> Result<()> {
                     poll_secs: opts.poll_secs,
                     build: Some(crate::my_build().pin_string()),
                 };
-                crate::presence::publish_detached(root.clone(), p, last_heartbeat.is_none());
+                crate::presence::publish_detached(root.clone(), p);
                 last_heartbeat = Some(std::time::Instant::now());
             }
         }

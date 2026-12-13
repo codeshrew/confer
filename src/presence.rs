@@ -102,20 +102,76 @@ pub fn publish(root: &Path, p: &Presence) -> Result<()> {
 /// `publish`, off the caller's thread. The watch loop refreshes its lock between polls, so a push
 /// stalled for the full git timeout looked like a dead watcher: the plugin restarted it, and the
 /// new one's first push stalled too. Skips this beat if the last one is still running.
-pub fn publish_detached(root: std::path::PathBuf, p: Presence, warn: bool) {
+pub fn publish_detached(root: std::path::PathBuf, p: Presence) {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     static BUSY: AtomicBool = AtomicBool::new(false);
+    static STREAK: Mutex<Streak> = Mutex::new(Streak::new());
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        if let Err(e) = publish(&root, &p) {
-            if warn {
-                crate::warn_safety(format!("presence publish failed ({e}); peers will see you as stale"));
-            }
+        let result = publish(&root, &p);
+        let said = STREAK.lock().map(|mut s| s.record(result.as_ref().err(), std::time::Instant::now()));
+        match said {
+            Ok(Some(Said::Failing(m))) => crate::warn_safety(m),
+            Ok(Some(Said::Restored(m))) => crate::hint(m),
+            _ => {}
         }
         BUSY.store(false, Ordering::SeqCst);
     });
+}
+
+/// Failed heartbeats in a row, so a single network blip stays quiet.
+///
+/// Every line a watcher writes wakes its agent, and on a laptop the first push after waking from
+/// sleep often fails (DNS not back, a reset connection, an ssh banner timeout) and the next one
+/// heals it. Orbit reported a dozen-plus such wakes on Athena, each one telling Lela that peers
+/// would see her agent as stale when they never did (confer-jarvis-orbit SDBEFK, 2026-12-13).
+/// So: warn once when presence has failed for long enough that peers really would see the agent as
+/// stale, and say so once more when it comes back.
+pub(crate) struct Streak {
+    since: Option<std::time::Instant>,
+    failures: u32,
+    warned: bool,
+}
+
+pub(crate) enum Said {
+    Failing(String),
+    Restored(String),
+}
+
+impl Streak {
+    /// Failures in a row before saying anything...
+    const FAILURES: u32 = 3;
+    /// ...and for at least this long.
+    const FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+    pub(crate) const fn new() -> Self {
+        Streak { since: None, failures: 0, warned: false }
+    }
+
+    pub(crate) fn record(&mut self, err: Option<&anyhow::Error>, now: std::time::Instant) -> Option<Said> {
+        let Some(e) = err else {
+            let said = self.warned.then(|| {
+                let mins = self.since.map_or(0, |t| now.duration_since(t).as_secs() / 60);
+                Said::Restored(format!("presence restored after about {mins} min; peers see you again"))
+            });
+            *self = Streak::new();
+            return said;
+        };
+        let since = *self.since.get_or_insert(now);
+        self.failures += 1;
+        if self.warned || self.failures < Self::FAILURES || now.duration_since(since) < Self::FOR {
+            return None;
+        }
+        self.warned = true;
+        Some(Said::Failing(format!(
+            "presence publish has failed {} times in a row over {} min (last: {e}); peers will see you as stale",
+            self.failures,
+            now.duration_since(since).as_secs() / 60
+        )))
+    }
 }
 
 /// The sha `refname` resolves to locally, if any.
@@ -447,6 +503,30 @@ pub fn glyph(l: &Live) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blip_the_next_heartbeat_heals_says_nothing() {
+        use super::{Said, Streak};
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let e = anyhow::anyhow!("Could not resolve hostname github.com");
+        let mut s = Streak::new();
+        assert!(s.record(Some(&e), t).is_none(), "one failure is a blip");
+        assert!(s.record(None, t + Duration::from_secs(180)).is_none(), "recovery after silence is silent");
+        // Two failures, even spread over a long time, are not enough on their own...
+        assert!(s.record(Some(&e), t).is_none());
+        assert!(s.record(Some(&e), t + Duration::from_secs(900)).is_none());
+        // ...nor are three quick ones.
+        let mut q = Streak::new();
+        for i in 0..5 {
+            assert!(q.record(Some(&e), t + Duration::from_secs(i * 60)).is_none(), "quick failures {i}");
+        }
+        // Three over ten minutes: say so, once.
+        assert!(matches!(s.record(Some(&e), t + Duration::from_secs(1080)), Some(Said::Failing(m)) if m.contains("3 times")));
+        assert!(s.record(Some(&e), t + Duration::from_secs(1260)).is_none(), "warned once, not every beat");
+        assert!(matches!(s.record(None, t + Duration::from_secs(1440)), Some(Said::Restored(m)) if m.contains("24 min")));
+        assert!(s.record(Some(&e), t + Duration::from_secs(1620)).is_none(), "a new streak starts quiet");
+    }
+
     use super::*;
 
     fn p(last_seen: &str, poll: u64) -> Presence {

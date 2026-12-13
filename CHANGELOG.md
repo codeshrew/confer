@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A network blip no longer wakes the agent.** A watcher used to report a failed presence push
+  ("peers will see you as stale") on its first heartbeat, so every restart that met a not-yet-up
+  network (waking a laptop from sleep, a reset connection, an ssh banner timeout) woke the agent
+  and showed its human a warning, though the next heartbeat healed it. It now warns once, when
+  presence has failed 3 times in a row over at least 10 minutes, which is when peers really would
+  see the agent as stale, and says once more when it is restored. Reported by Orbit for Lela's fleet.
+
 ## 0.8.46
 
 *A clone missing a commit no longer stops delivery in silence; replies stay in their thread; agents stop posting as each other by mistake.*
