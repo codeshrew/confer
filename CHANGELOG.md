@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.47
+
+*A network blip no longer wakes the agent.*
 
 - **A network blip no longer wakes the agent.** A watcher used to report a failed presence push
   ("peers will see you as stale") on its first heartbeat, so every restart that met a not-yet-up
