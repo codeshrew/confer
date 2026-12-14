@@ -15,7 +15,31 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_confer");
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// Each test run leaves its temp dirs behind (hubs, clones, homes: about 400 dirs per run of the
+/// whole suite). Remove those of earlier runs whose process is gone, so they don't pile up between
+/// the OS's own temp cleanups. A run still in progress keeps its dirs.
+fn sweep_dead_runs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let me = std::process::id().to_string();
+    let mut alive = std::collections::HashMap::<String, bool>::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(pid) = name.strip_prefix("confer-api-").and_then(|r| r.split('-').next()).map(String::from) else { continue };
+        if pid == me || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let live = *alive.entry(pid.clone()).or_insert_with(|| {
+            Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+        });
+        if !live {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 fn tmp(tag: &str) -> PathBuf {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(sweep_dead_runs);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let p = std::env::temp_dir().join(format!("confer-api-{}-{tag}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);

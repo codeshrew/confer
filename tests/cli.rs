@@ -13,7 +13,37 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_confer");
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// Each test run leaves its temp dirs behind (hubs, clones, homes: about 2,000 dirs and 250 MB per
+/// run of the whole suite, unit tests included). Remove those of earlier runs whose process is gone, so they don't pile up between
+/// the OS's own temp cleanups. A run still in progress keeps its dirs.
+fn sweep_dead_runs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let me = std::process::id().to_string();
+    let mut alive = std::collections::HashMap::<String, bool>::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        // This suite's dirs, and the unit tests' (they share the temp dir and the same naming).
+        const PREFIXES: &[&str] = &[
+            "confer-cli-", "confer-api-", "confer-git-", "confer-keyring-", "confer-binref-", "confer-refcode-",
+            "confer-seen-test-", "confer-spool-", "confer-tiers-", "confer-clonehome-",
+        ];
+        let rest = PREFIXES.iter().find_map(|p| name.strip_prefix(p));
+        let Some(pid) = rest.and_then(|r| r.split('-').next()).map(String::from) else { continue };
+        if pid == me || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let live = *alive.entry(pid.clone()).or_insert_with(|| {
+            Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        });
+        if !live {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 fn tmp(tag: &str) -> PathBuf {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(sweep_dead_runs);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let p = std::env::temp_dir().join(format!("confer-cli-{}-{tag}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
