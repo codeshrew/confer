@@ -205,29 +205,29 @@ pub(crate) fn cmd_hub(action: HubAction, yes: bool) -> Result<()> {
             let root = config::repo_root()?;
             let path = root.join(".confer-hub-id");
             if let Some(existing) = config::declared_hub_id(&root) {
-                println!("already declared: {existing}\n  ({} — nothing to do)", path.display());
-                return Ok(());
+                // A hub whose history was rewritten still carries its old id, which every clone now
+                // refuses; this is how it gets the right one.
+                if let config::DeclaredId::Refuted { real } = config::check_declared_id(&root, &existing) {
+                    println!("replacing {existing}: this hub's first commit is {real}");
+                } else {
+                    println!("already declared: {existing}\n  ({} — nothing to do)", path.display());
+                    return Ok(());
+                }
             }
             // MUST be the root-commit sha, not a fresh id. Every cursor, read frontier, watch
             // preference and lock on the fleet is filed under the DERIVED value; declaring anything
             // else would silently repoint all of it — the same damage as the bug being fixed. So this
             // only runs where the derivation still works, which is why it says "from a healthy clone".
-            let out = gitcmd::output(&root, &["rev-list", "--max-parents=0", "HEAD"])
-                .map_err(|e| anyhow!("could not read this hub's root commit: {e}"))?;
-            let sha = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if sha.len() != 40 {
-                return Err(anyhow!(
-                    "this clone cannot resolve the hub's root commit, so it must NOT declare one — \
+            let sha = match config::root_commits(&root) {
+                Ok(roots) => roots[0].clone(),
+                Err(why) => return Err(anyhow!(
+                    "this clone cannot resolve the hub's root commit ({why}), so it must NOT declare one — \
                      declaring a different id here would repoint every cursor and preference on the \
                      fleet. Run `confer hub declare-id` from a clone where `git rev-list \
                      --max-parents=0 HEAD` works (a full clone, or one that has fetched the missing \
                      objects), then push."
-                ));
-            }
+                )),
+            };
             std::fs::write(&path, format!("{sha}\n"))?;
             println!("declared this hub's id: {sha}");
             println!("  wrote {}", path.display());

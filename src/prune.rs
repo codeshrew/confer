@@ -89,6 +89,9 @@ pub fn live_hub_keys() -> Option<BTreeSet<String>> {
         let p = PathBuf::from(&t.hub);
         if looks_like_hub(&p) {
             keys.insert(config::hub_key(&p));
+            // Even when `hub_key` refuses a declared id, state filed under it may be a real hub's.
+            // A claim earns no trust, but it is reason enough not to delete.
+            keys.extend(config::declared_hub_id(&p));
         }
     }
 
@@ -115,6 +118,7 @@ pub fn live_hub_keys() -> Option<BTreeSet<String>> {
                     let p = role.path();
                     if looks_like_hub(&p) {
                         keys.insert(config::hub_key(&p));
+                        keys.extend(config::declared_hub_id(&p));
                     }
                 }
             }

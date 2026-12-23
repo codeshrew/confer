@@ -575,6 +575,15 @@ fn seed_hub_on_join(root: &std::path::Path) {
     // will only trust a `confirmed:true` pin.
     match knownhubs::verify(&name, root) {
         knownhubs::Verdict::FirstSight { root: r, tip } => {
+            // The same first commit under another address is a hub that moved, a mirror, or a copy
+            // someone else controls. confer cannot tell which, and they share one identity, so say so.
+            if let Some((other, _)) = knownhubs::load().iter().find(|(n, rec)| **n != name && rec.root == r) {
+                warn_trust(format!(
+                    "'{name}' has the same first commit as '{other}', so it shares that hub's trust and \
+                     pinned keys on this machine. That is right if the hub moved or this is your mirror. \
+                     If not, do NOT use this clone: it may be a copy someone else controls."
+                ));
+            }
             if knownhubs::record(&name, &r, &tip, false).is_ok() {
                 hint(format!(
                     "recorded (UNCONFIRMED) hub identity for '{name}' (root {}). Verify + confirm with `confer hub repin`.",

@@ -562,19 +562,48 @@ pub(crate) fn cmd_doctor(dir: Option<String>, fix: bool, json: bool, check: bool
 /// same words are load-bearing and the ORDER matters — arming before repairing writes the lock,
 /// cursor and preferences under a fallback key the repair then abandons, which also leaves a watch
 /// lock the next arm cannot see (a third route into duplicate watchers).
+///
+/// Since a declared id is checked before it is used, "declares" here means declared AND in use: this
+/// clone proved it earlier, or this machine recorded it for the hub's address. A declared id that is
+/// neither is refused, so the namespace has moved and the undeclared advice applies.
 fn root_failure_stakes(declared: Option<&str>) -> String {
     match declared {
         Some(id) => format!(
-            "this hub DECLARES its id ({}), and `hub_key` reads that file instead of traversing — \
+            "this hub DECLARES its id ({}), and this machine has already checked it — \
              so your cursor, watch lock, read frontier and watch preferences are NOT affected by \
              this and cannot be moved by it. Repair it whenever; arming first is safe.",
             &id[..id.len().min(12)]
         ),
-        None => "this hub does NOT declare an id, so the identity namespace IS at stake: until the \
+        None => "this hub has no declared id that this machine can vouch for, so the identity namespace IS at stake: until the \
                  root resolves, confer falls back to a URL-derived key, and a watch armed now writes \
                  its lock, cursor and preferences under a key the repair will abandon — orphaning \
                  them, and leaving a watch lock the next arm cannot see. REPAIR FIRST, then arm."
             .to_string(),
+    }
+}
+
+/// `doctor`'s word on a hub whose first commit is `sha`: fine, unless the hub declares some other id.
+fn identity_finding(root: &std::path::Path, sha: &str) -> doctor::Finding {
+    match config::declared_hub_id(root) {
+        Some(id) if id != sha => doctor::Finding {
+            level: doctor::Level::Warn,
+            title: format!(
+                "hub identity: ‼ this hub claims the id {} but its first commit is {}. confer ignores \
+                 the claim, so nothing saved for {} applies here.",
+                &id[..12], &sha[..12], &id[..12]
+            ),
+            fix: Some(
+                "if you did not expect this, treat the hub as someone else's. If you rewrote its \
+                 history yourself: `confer hub declare-id`, commit and push, then confirm its agents' \
+                 keys again with `confer confirm-key`."
+                    .to_string(),
+            ),
+        },
+        _ => doctor::Finding {
+            level: doctor::Level::Ok,
+            title: format!("hub identity: single-root {} (pinnable).", &sha[..sha.len().min(12)]),
+            fix: None,
+        },
     }
 }
 
@@ -656,11 +685,7 @@ fn advisory_findings(root: &std::path::Path) -> Vec<doctor::Finding> {
             }
         }
         match config::hub_root_strict(root) {
-            Ok(config::HubRoot::Commit(sha)) => out.push(doctor::Finding {
-                level: doctor::Level::Ok,
-                title: format!("hub identity: single-root {} (pinnable).", &sha[..sha.len().min(12)]),
-                fix: None,
-            }),
+            Ok(config::HubRoot::Commit(sha)) => out.push(identity_finding(root, &sha)),
             Ok(config::HubRoot::NoCommits) => out.push(doctor::Finding {
                 level: doctor::Level::Info,
                 title: "hub identity: no commits yet — not pinnable until the first commit lands."
@@ -684,12 +709,14 @@ fn advisory_findings(root: &std::path::Path) -> Vec<doctor::Finding> {
                 // namespace. On an UNDECLARED hub the same text is load-bearing and the ORDER
                 // matters: arming before the repair writes the cursor, lock and preferences under
                 // a fallback key that the repair then abandons.
-                let declared = config::declared_hub_id(root);
+                let declared = config::declared_hub_id(root).filter(|id| config::hub_key(root) == *id);
                 let stakes = root_failure_stakes(declared.as_deref());
                 let msg = e.to_string();
                 let stale_cache = msg.contains("commit-graph");
                 let absent = msg.contains("Could not read") || msg.contains("Not a valid object");
-                let fix = if stale_cache {
+                let fix = if msg.contains("shallow clone") {
+                    "`git fetch --unshallow`, then re-run `confer doctor`."
+                } else if stale_cache {
                     "the commit-graph is reporting this — remove the cache and re-run `confer doctor`: \
                      `rm .git/objects/info/commit-graph`. That is a TEST as much as a fix: if the \
                      warning clears, it was a stale cache entry; if it changes to `Could not read`, \

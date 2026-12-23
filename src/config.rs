@@ -113,6 +113,9 @@ pub fn resolve_role(explicit: Option<String>, root: &Path) -> Result<String> {
 /// string the derivation already produces. Declaring anything else would silently repoint every
 /// cursor, frontier and preference on the fleet, which is the same damage as the bug. `confer hub
 /// declare-id` computes it from a healthy clone for exactly that reason.
+///
+/// This is only what the hub CLAIMS. Anyone who can write to a hub can put another hub's id here, so
+/// `hub_key` never uses it without [`check_declared_id`].
 pub fn declared_hub_id(root: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(root.join(".confer-hub-id")).ok()?;
     let id = raw.split_whitespace().next()?.to_string();
@@ -134,10 +137,125 @@ fn cached_hub_key(root: &Path) -> Option<String> {
     (id.len() == 40 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
 }
 
+/// How much of a declared hub id this machine can vouch for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeclaredId {
+    /// It is this clone's own root commit.
+    Proven,
+    /// The root is out of reach, but this machine resolved the same root for this hub's address
+    /// before (`known_hubs`, written on join). This is the case declaring an id exists for.
+    Recorded,
+    /// The clone's root commit is a different one (`real`): the file names another hub.
+    Refuted { real: String },
+    /// The root is out of reach and nothing recorded backs the claim.
+    Unproven { why: String },
+}
+
+/// Every root commit of a COMPLETE history, or why this clone cannot say. A shallow clone reports its
+/// boundary commit as a root, so it counts as "cannot say". Lazy fetching is off: a partial clone with
+/// a missing commit must answer now, not go to the network on every confer command.
+pub fn root_commits(root: &Path) -> std::result::Result<Vec<String>, String> {
+    let git = |args: &[&str]| -> std::result::Result<String, String> {
+        let o = crate::gitcmd::output_env(root, args, &[("GIT_NO_LAZY_FETCH", "1")])
+            .map_err(|e| format!("could not run git ({e})"))?;
+        if !o.status.success() {
+            let err = String::from_utf8_lossy(&o.stderr);
+            return Err(format!("git failed: {}", err.lines().next().unwrap_or("(no stderr)").trim()));
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    if git(&["rev-parse", "--is-shallow-repository"])? != "false" {
+        return Err("this is a shallow clone, so its first commit is not here".into());
+    }
+    let roots: Vec<String> =
+        git(&["rev-list", "--max-parents=0", "HEAD"])?.split_whitespace().map(String::from).collect();
+    if roots.is_empty() {
+        return Err("git reported no root commit".into());
+    }
+    Ok(roots)
+}
+
+/// Check a declared id against this clone's history, then against what this machine recorded for the
+/// hub's address. The file is written by the hub, so neither its presence nor its being a known id
+/// says anything: a second hub declaring the first one's id used to inherit its trust tier and pins.
+pub fn check_declared_id(root: &Path, declared: &str) -> DeclaredId {
+    match root_commits(root) {
+        Ok(roots) if roots.iter().any(|r| r == declared) => DeclaredId::Proven,
+        Ok(roots) => DeclaredId::Refuted { real: roots[0].clone() },
+        Err(why) => {
+            let recorded = crate::config_hub::current_hub_name(root)
+                .ok()
+                .and_then(|name| crate::knownhubs::get(&name))
+                .is_some_and(|rec| rec.root == declared);
+            if recorded {
+                DeclaredId::Recorded
+            } else {
+                DeclaredId::Unproven { why }
+            }
+        }
+    }
+}
+
+/// The key for a hub whose declared id did not hold up. Never the declared id: this hub gets a
+/// namespace of its own, at the lowest tier unless its real id already has one, and the refusal is
+/// said out loud. Nothing filed under the declared id is touched.
+fn key_without_declared(root: &Path, declared: &str, verdict: DeclaredId) -> String {
+    let short = |id: &str| id[..id.len().min(12)].to_string();
+    let key = match verdict {
+        DeclaredId::Refuted { real } => {
+            crate::warn_trust(format!(
+                "the hub at {} claims the id {}, but its first commit is {}. Ignoring the claim: \
+                 trust and pinned keys saved for {} do NOT apply here. If you did not expect this, \
+                 treat this hub as someone else's. If you rewrote its history yourself, run \
+                 `confer hub declare-id` here and push.",
+                root.display(), short(declared), short(&real), short(declared)
+            ));
+            real
+        }
+        DeclaredId::Unproven { why } => {
+            // What this clone resolved for itself earlier still stands; only the claim is refused.
+            let key = cached_hub_key(root).unwrap_or_else(|| url_derived_key(root));
+            crate::warn_trust(format!(
+                "cannot check the id {} that the hub at {} claims ({why}), and this machine has no \
+                 record of it for this address. Using a separate, low-trust identity until it can be \
+                 checked: saved trust, pinned keys, cursor and inbox for {} do NOT apply here. Run \
+                 `git fetch --unshallow` in it (shallow clone) or `confer sync` (missing history), or re-clone.",
+                short(declared), root.display(), short(declared)
+            ));
+            key
+        }
+        DeclaredId::Proven | DeclaredId::Recorded => return declared.to_string(),
+    };
+    if crate::tiers::get(&key).is_none() {
+        let _ = crate::tiers::set_default(&key, crate::tiers::Tier::Foreign);
+    }
+    key
+}
+
+fn cache_hub_key(root: &Path, id: &str) {
+    if let Some(p) = cached_key_path(root) {
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, id).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 pub fn hub_key(root: &Path) -> String {
-    // Declared beats derived: a checked-out file cannot fail the way a traversal can.
+    // A declared id counts once it is proven, and the proof is cached, so a later git failure cannot
+    // take it away (the cache lives in `.git`, where the hub cannot write).
     if let Some(id) = declared_hub_id(root) {
-        return id;
+        if cached_hub_key(root).as_deref() == Some(id.as_str()) {
+            return id;
+        }
+        return match check_declared_id(root, &id) {
+            DeclaredId::Proven => {
+                cache_hub_key(root, &id);
+                id
+            }
+            DeclaredId::Recorded => id,
+            verdict => key_without_declared(root, &id, verdict),
+        };
     }
     // Then what this clone resolved before. Deriving it again on every call is what let a TRANSIENT
     // git failure fork the namespace: on Athena (argus, 0.8.38) git hit EAGAIN under load, the key
@@ -155,12 +273,7 @@ pub fn hub_key(root: &Path) -> String {
     {
         if o.status.success() {
             if let Some(sha) = String::from_utf8_lossy(&o.stdout).split_whitespace().next() {
-                if let Some(p) = cached_key_path(root) {
-                    let tmp = p.with_extension("tmp");
-                    if std::fs::write(&tmp, sha).is_ok() {
-                        let _ = std::fs::rename(&tmp, &p);
-                    }
-                }
+                cache_hub_key(root, sha);
                 return sha.to_string();
             }
         }
@@ -265,6 +378,14 @@ pub enum HubRoot {
 }
 
 pub fn hub_root_strict(root: &Path) -> Result<HubRoot> {
+    // A shallow clone reports its boundary commit as the root. Pinning that would file a wrong
+    // identity for this address, and `check_declared_id` relies on what is recorded there.
+    if crate::crosshub::is_shallow(root) {
+        return Err(anyhow!(
+            "{} is a shallow clone, so its root commit is not here — run `git fetch --unshallow`",
+            root.display()
+        ));
+    }
     let o = Command::new("git")
         .arg("-C")
         .arg(root)

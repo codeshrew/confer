@@ -11730,3 +11730,219 @@ fn a_peer_on_this_machine_still_wakes_a_watcher_at_once() {
     let _ = w.wait();
     assert!(got, "a same-machine message must not wait for the next poll");
 }
+
+// ── a hub's declared id is a claim, not a fact ──────────────────────────────────────
+
+fn root_of(dir: &Path) -> String {
+    let r = out(&git(dir, &["rev-list", "--max-parents=0", "HEAD"])).trim().to_string();
+    assert_eq!(r.len(), 40, "the root must be resolvable here: {r:?}");
+    r
+}
+
+/// Put `id` in the hub's `.confer-hub-id` and push it, as anyone with write access can.
+fn declare(hub: &Hub, id: &str) {
+    let d = hub.clone("declarer").dir;
+    std::fs::write(d.join(".confer-hub-id"), format!("{id}\n")).unwrap();
+    git(&d, &["add", ".confer-hub-id"]);
+    git(&d, &["commit", "-q", "-m", "declare hub id"]);
+    assert!(ok(&git(&d, &["push", "-q", "origin", "HEAD:main"])));
+}
+
+/// A hub that declares its own root, as `confer init` leaves it. Returns that id.
+fn declared_hub() -> (Hub, String) {
+    let hub = new_hub();
+    let id = root_of(&hub.clone("reader").dir);
+    declare(&hub, &id);
+    (hub, id)
+}
+
+fn join_with_key(c: &Clone) {
+    let k = tmp("hubid-key").join("k");
+    assert!(ok(&Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-q", "-f", k.to_str().unwrap()])
+        .output()
+        .unwrap()));
+    let o = c.confer(&["join", "--role", &c.role, "--signing-key", k.to_str().unwrap()]);
+    assert!(ok(&o), "join: {}", err(&o));
+}
+
+/// A clone of `hub` with only its newest commit, which cannot prove any id. `file://` because git
+/// ignores `--depth` on a plain path.
+fn shallow_clone(hub: &Hub, role: &str, home: &Path) -> Clone {
+    let dir = tmp(&format!("shallow-{role}"));
+    let url = format!("file://{}", hub.bare.display());
+    assert!(ok(&Command::new("git")
+        .args(["clone", "-q", "--depth", "1", &url, dir.to_str().unwrap()])
+        .output()
+        .unwrap()));
+    assert_eq!(out(&git(&dir, &["rev-parse", "--is-shallow-repository"])).trim(), "true");
+    // Same address as the full clones, which use the plain path.
+    git(&dir, &["remote", "set-url", "origin", hub.bare.to_str().unwrap()]);
+    Clone { dir, role: role.into(), home: home.to_path_buf() }
+}
+
+fn tier(c: &Clone) -> String {
+    out(&c.confer(&["trust"]))
+}
+
+fn pins(home: &Path, id: &str) -> String {
+    std::fs::read_to_string(home.join(format!(".confer/keyring/{id}.json"))).unwrap_or_default()
+}
+
+#[test]
+fn a_hub_declaring_another_hubs_id_gets_none_of_its_trust() {
+    let (mine, my_id) = declared_hub();
+    let home = mine.home.clone();
+    let a = mine.clone("alpha");
+    join_with_key(&a);
+    assert!(ok(&a.confer(&["trust", "own"])));
+    let my_pins = pins(&home, &my_id);
+    assert!(my_pins.contains("alpha"), "alpha is pinned under my hub: {my_pins}");
+
+    // Someone else's hub, with my hub's id in its file.
+    let theirs = new_hub();
+    declare(&theirs, &my_id);
+    let m = theirs.clone_with_home("mallory", &home);
+    let their_id = root_of(&m.dir);
+    join_with_key(&m);
+
+    let o = m.confer(&["trust"]);
+    assert!(out(&o).contains("foreign"), "their hub must not be 'own': {}", out(&o));
+    assert!(err(&o).contains("‼") && err(&o).contains(&my_id[..12]), "say what was refused: {}", err(&o));
+    assert_eq!(pins(&home, &my_id), my_pins, "their agent must not reach my hub's pins");
+    assert!(pins(&home, &their_id).contains("mallory"), "it is pinned under their own hub");
+    assert!(tier(&a).contains("own"), "my hub keeps its tier: {}", tier(&a));
+    let d = out(&m.confer(&["doctor"]));
+    assert!(d.contains("claims the id"), "doctor must name it: {d}");
+    assert!(!out(&a.confer(&["doctor"])).contains("claims the id"), "and stay quiet on mine");
+}
+
+#[test]
+fn a_hub_already_filed_under_another_id_is_separated_and_nothing_is_lost() {
+    // The state 0.8.47 leaves behind: the other hub's clone was never cached, my hub is 'own', and
+    // the other hub's agent sits, confirmed, in my hub's pin file.
+    let (mine, my_id) = declared_hub();
+    let home = mine.home.clone();
+    let a = mine.clone("alpha");
+    join_with_key(&a);
+    assert!(ok(&a.confer(&["trust", "own"])));
+    let theirs = new_hub();
+    declare(&theirs, &my_id);
+    let m = theirs.clone_with_home("mallory", &home);
+    let f = home.join(format!(".confer/keyring/{my_id}.json"));
+    let mut v: serde_json::Value = serde_json::from_str(&pins(&home, &my_id)).unwrap();
+    v["mallory"] = serde_json::json!({"pubkey": "ssh-ed25519 AAAAMALLORY", "first_seen": "t0", "confirmed": true});
+    std::fs::write(&f, v.to_string()).unwrap();
+    let before = pins(&home, &my_id);
+
+    assert!(tier(&m).contains("foreign"), "it falls to the lowest tier, never to none: {}", tier(&m));
+    assert!(tier(&a).contains("own"));
+    assert_eq!(pins(&home, &my_id), before, "no pin, right or wrong, is dropped behind the human's back");
+}
+
+#[test]
+fn a_first_contact_that_cannot_prove_its_id_is_low_trust_until_it_can() {
+    let (hub, id) = declared_hub();
+    let home = hub.home.clone();
+    std::fs::write(home.join(".confer/tiers.json"), format!(r#"{{"{id}":"own"}}"#)).unwrap();
+    let s = shallow_clone(&hub, "alpha", &home);
+    let o = s.confer(&["trust"]);
+    assert!(out(&o).contains("foreign"), "an unproven claim gets no trust: {}", out(&o));
+    assert!(err(&o).contains("shallow") && err(&o).contains("--unshallow"), "say why and how to fix: {}", err(&o));
+    let d = s.confer(&["hub", "declare-id"]);
+    assert!(out(&d).contains("already declared"), "a shallow clone must not rewrite the id: {}", out(&d));
+
+    assert!(ok(&git(&s.dir, &["fetch", "-q", "--unshallow", &format!("file://{}", hub.bare.display())])));
+    let o = s.confer(&["trust"]);
+    assert!(out(&o).contains("own") && !err(&o).contains("‼"), "proven now: {}{}", out(&o), err(&o));
+}
+
+#[test]
+fn a_shallow_clone_of_a_hub_this_machine_knows_keeps_its_id() {
+    // What declaring an id is for: history that cannot be walked must not fork the namespace.
+    let (hub, _) = declared_hub();
+    let a = hub.clone("alpha");
+    join_with_key(&a);
+    assert!(ok(&a.confer(&["trust", "own"])));
+    let s = shallow_clone(&hub, "beta", &hub.home);
+    let o = s.confer(&["trust"]);
+    assert!(out(&o).contains("own") && !err(&o).contains("‼"), "{}{}", out(&o), err(&o));
+
+    // The same clone pointed at an address this machine never recorded proves nothing.
+    git(&s.dir, &["remote", "set-url", "origin", "https://example.invalid/other/hub.git"]);
+    assert!(tier(&s).contains("foreign"), "{}", tier(&s));
+}
+
+#[test]
+fn a_moved_hub_keeps_its_identity_and_joining_the_new_address_says_so() {
+    let (hub, id) = declared_hub();
+    let a = hub.clone("alpha");
+    join_with_key(&a);
+    assert!(ok(&a.confer(&["trust", "own"])));
+    let moved = Hub { bare: hub.bare.with_file_name("moved.git"), home: hub.home.clone() };
+    std::fs::rename(&hub.bare, &moved.bare).unwrap();
+    git(&a.dir, &["remote", "set-url", "origin", moved.bare.to_str().unwrap()]);
+    let o = a.confer(&["trust"]);
+    assert!(out(&o).contains("own") && !err(&o).contains("‼"), "{}{}", out(&o), err(&o));
+
+    // A fresh clone of the new address has the same first commit, so it is the same hub to confer.
+    // It could equally be a copy someone else controls, so the shared trust must not be silent.
+    let b = moved.clone("beta");
+    let j = b.confer(&["join", "--role", "beta"]);
+    assert!(ok(&j), "{}", err(&j));
+    assert!(err(&j).contains("same first commit"), "{}", err(&j));
+    assert!(tier(&b).contains("own"));
+    assert!(pins(&hub.home, &id).contains("alpha"));
+}
+
+#[test]
+fn a_rewritten_hub_loses_its_old_trust_out_loud_and_can_declare_again() {
+    let (hub, id) = declared_hub();
+    let a = hub.clone("alpha");
+    join_with_key(&a);
+    assert!(ok(&a.confer(&["trust", "own"])));
+    let before = pins(&hub.home, &id);
+
+    // Same address, same files, new first commit.
+    let w = hub.clone("rewriter").dir;
+    git(&w, &["checkout", "-q", "--orphan", "fresh"]);
+    git(&w, &["commit", "-q", "-m", "start over"]);
+    assert!(ok(&git(&w, &["push", "-q", "-f", "origin", "HEAD:main"])));
+    let b = hub.clone("beta");
+    let real = root_of(&b.dir);
+    assert_ne!(real, id);
+
+    let o = b.confer(&["trust"]);
+    assert!(out(&o).contains("foreign") && err(&o).contains("‼"), "{}{}", out(&o), err(&o));
+    assert_eq!(pins(&hub.home, &id), before, "the old pins stay where they were");
+
+    let d = b.confer(&["hub", "declare-id"]);
+    assert!(ok(&d), "{}", err(&d));
+    assert_eq!(std::fs::read_to_string(b.dir.join(".confer-hub-id")).unwrap().trim(), real);
+    assert!(!err(&b.confer(&["trust"])).contains("‼"), "declared correctly, so nothing to refuse");
+}
+
+#[test]
+fn a_proven_declared_id_survives_git_failing_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, _) = declared_hub();
+    let a = hub.clone("alpha");
+    assert!(ok(&a.confer(&["trust", "own"])));
+    let bindir = tmp("hubid-bin");
+    let fg = bindir.join("git");
+    let real = out(&Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
+    std::fs::write(
+        &fg,
+        format!("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = rev-list ] && exit 128; done\nexec '{}' \"$@\"\n", real.trim()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = Command::new(BIN)
+        .env("HOME", &a.home)
+        .env("CONFER_HUB", &a.dir)
+        .env("PATH", format!("{}:{}", bindir.display(), std::env::var("PATH").unwrap_or_default()))
+        .args(["trust"])
+        .output()
+        .unwrap();
+    assert!(out(&o).contains("own") && !err(&o).contains("‼"), "{}{}", out(&o), err(&o));
+}
