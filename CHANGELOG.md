@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.48
+
+*hub_key: check a declared hub id before using it*
+
+`.confer-hub-id` is written by the hub, so it is a claim. `hub_key` took it as fact, and a hub that
+declared another hub's id was filed under it: same trust tier, same key pins, same cursor and locks.
+
+A declared id now counts when it is this clone's own root commit (the proof is cached in `.git`), or,
+when the root cannot be reached, when this machine already recorded that root for the hub's address in
+`known_hubs`. That keeps what declaring an id is for: a clone with missing history does not fork its
+namespace. Any other claim is refused out loud, and the hub gets its own key at the `foreign` tier.
+Nothing saved under the claimed id is changed or removed.
+
+Also: `doctor` names a refused id, `hub declare-id` replaces an id that is not the root and refuses
+shallow clones, a shallow clone's boundary commit is no longer pinned as a hub's root, `prune` keeps
+state under a refused id, and `join` says when a new address shares a known hub's first commit.
+
 ## 0.8.47
 
 *A network blip no longer wakes the agent.*
